@@ -70,6 +70,7 @@ func plugin_api_version() C.uint32_t {
 //export plugin_set_host
 func plugin_set_host(api *C.bot_host_api_t) {
 	hostAPI = api
+	hostLog(0, "plugin_set_host called")
 }
 
 //export plugin_free
@@ -88,11 +89,11 @@ func plugin_init(configJSON *C.char) *C.char {
 
 //export plugin_start
 func plugin_start() {
+	hostLog(0, "plugin_start called")
 	keyEvtCh = make(chan queuedKeyEv, 256)
 	downKeys = make(map[uint32]struct{})
 	startProcessor()
 	gamepadEvtCh = make(chan queuedGamepadEv, 64)
-	gamepadSubs = make(map[string]struct{})
 	startGamepadProcessor()
 	if err := startHook(onKeyEvent); err != nil {
 		hostLog(3, "keylistener: failed to start keyboard hook: %v", err)
@@ -128,42 +129,43 @@ func plugin_call_action(name, jsonArgs, meta *C.char) *C.char {
 	goName := C.GoString(name)
 	goArgs := C.GoString(jsonArgs)
 
+	moduleName := C.GoString(meta)
+	if moduleName != "" {
+		var metaData map[string]any
+		if err := json.Unmarshal([]byte(moduleName), &metaData); err == nil {
+			if caller, ok := metaData["caller"].(string); ok && caller != "" {
+				moduleName = caller
+			}
+		}
+	}
+	if moduleName == "" {
+		// backward compat: parse from jsonArgs
+		json.Unmarshal([]byte(goArgs), &moduleName)
+	}
+	if moduleName == "" {
+		return nil
+	}
+
 	switch goName {
 	case "listen":
-		var moduleName string
-		if err := json.Unmarshal([]byte(goArgs), &moduleName); err != nil || moduleName == "" {
-			return nil
-		}
 		p.mu.Lock()
 		p.subscribers[moduleName] = struct{}{}
 		p.mu.Unlock()
 		hostLog(0, "%s subscribed to key events", moduleName)
 		return nil
 	case "stop_listen":
-		var moduleName string
-		if err := json.Unmarshal([]byte(goArgs), &moduleName); err != nil || moduleName == "" {
-			return nil
-		}
 		p.mu.Lock()
 		delete(p.subscribers, moduleName)
 		p.mu.Unlock()
 		hostLog(0, "%s unsubscribed from key events", moduleName)
 		return nil
 	case "listen_controller":
-		var moduleName string
-		if err := json.Unmarshal([]byte(goArgs), &moduleName); err != nil || moduleName == "" {
-			return nil
-		}
 		gamepadSubsMu.Lock()
 		gamepadSubs[moduleName] = struct{}{}
 		gamepadSubsMu.Unlock()
 		hostLog(0, "%s subscribed to gamepad events", moduleName)
 		return nil
 	case "stop_listen_controller":
-		var moduleName string
-		if err := json.Unmarshal([]byte(goArgs), &moduleName); err != nil || moduleName == "" {
-			return nil
-		}
 		gamepadSubsMu.Lock()
 		delete(gamepadSubs, moduleName)
 		gamepadSubsMu.Unlock()

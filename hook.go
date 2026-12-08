@@ -81,6 +81,7 @@ func getHookCallback() uintptr {
 }
 
 func startHook(handler func(vkCode uint32, flags uint32, wParam uintptr)) error {
+	hostLog(0, "startHook entry")
 	if hookHandle != 0 {
 		stopHook()
 	}
@@ -94,11 +95,14 @@ func startHook(handler func(vkCode uint32, flags uint32, wParam uintptr)) error 
 	go func() {
 		runtime.LockOSThread()
 		defer runtime.UnlockOSThread()
+		hostLog(0, "startHook goroutine started")
 
 		// Initialize raw input window for gamepad (best-effort)
 		gpHwnd, gpErr := initRawInput()
 		if gpErr != nil {
-			hostLog(2, "keylistener: rawinput init failed, gamepad unavailable: %v", gpErr)
+			hostLog(0, "rawinput: init failed: %v", gpErr)
+		} else {
+			hostLog(0, "rawinput: init succeeded (hwnd=%d)", gpHwnd)
 		}
 
 		done := make(chan struct{})

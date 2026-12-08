@@ -3,6 +3,7 @@
 package main
 
 import (
+	"errors"
 	"sync"
 	"syscall"
 	"unicode/utf16"
@@ -82,9 +83,11 @@ type WNDCLASSEXW struct {
 // ── Public state ──
 
 var (
-	rawInputHWND   uintptr
-	rawInputClass  atomWNDCLASS
-	rawInputWndProcCb uintptr
+	rawInputHWND  uintptr
+	rawInputClass atomWNDCLASS
+
+	rawInputWndProcCb   uintptr
+	rawInputWndProcOnce sync.Once
 
 	// Cached preparsed data handle per device handle
 	preparsedHandles   map[uintptr]uintptr
@@ -117,13 +120,17 @@ var (
 
 type atomWNDCLASS uintptr
 
-func init() {
-	rawInputWndProcCb = syscall.NewCallback(rawInputWndProc)
+func getRawInputWndProcCallback() uintptr {
+	rawInputWndProcOnce.Do(func() {
+		rawInputWndProcCb = syscall.NewCallback(rawInputWndProc)
+	})
+	return rawInputWndProcCb
 }
 
 func rawInputWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 	switch msg {
 	case WM_INPUT:
+		hostLog(0, "rawinput: WM_INPUT received")
 		parseRawInput(lParam)
 		return 0
 	case WM_INPUT_DEVICE_CHANGE:
@@ -146,7 +153,7 @@ func registerWindowClass() (atomWNDCLASS, error) {
 
 	wc := WNDCLASSEXW{
 		cbSize:        uint32(unsafe.Sizeof(WNDCLASSEXW{})),
-		lpfnWndProc:   rawInputWndProcCb,
+		lpfnWndProc:   getRawInputWndProcCallback(),
 		hInstance:     hInst,
 		lpszClassName: &className[0],
 	}
@@ -180,8 +187,8 @@ func registerRawInputDevice(hwnd uintptr) error {
 	dev := RAWINPUTDEVICE{
 		usUsagePage: HID_USAGE_PAGE_GENERIC,
 		usUsage:     HID_USAGE_GENERIC_GAMEPAD,
-		dwFlags:     0x00000100, // RIDEV_INPUTSINK — receive even when background
-		hwndTarget:  hwnd,
+		dwFlags:     0,
+		hwndTarget:  0,
 	}
 	ret, _, _ := procRegisterRawInputDevices.Call(
 		uintptr(unsafe.Pointer(&dev)),
@@ -189,8 +196,14 @@ func registerRawInputDevice(hwnd uintptr) error {
 		uintptr(unsafe.Sizeof(dev)),
 	)
 	if ret == 0 {
-		return windows.GetLastError()
+		err := windows.GetLastError()
+		hostLog(0, "rawinput: RegisterRawInputDevices failed: errno=%v", err)
+		if err != nil {
+			return err
+		}
+		return errors.New("RegisterRawInputDevices returned 0 (errno=0)")
 	}
+	hostLog(0, "rawinput: RegisterRawInputDevices succeeded (gamepad)")
 	return nil
 }
 
@@ -386,6 +399,9 @@ func parseRawInput(lParam uintptr) {
 	}
 
 	// Check for change and emit
+	btnCount := 0
+	for _, v := range st.buttons { if v { btnCount++ } }
+	hostLog(0, "rawinput: buttons_pressed=%d axes=%d", btnCount, len(st.axes))
 	if shouldEmitWindowsGamepad(st) {
 		ev := buildWindowsGamepadEvent(st)
 		// Update last state
@@ -509,12 +525,14 @@ func initRawInput() (uintptr, error) {
 
 	classAtom, err := registerWindowClass()
 	if err != nil {
+		hostLog(0, "rawinput: registerWindowClass failed: %v", err)
 		return 0, err
 	}
 	rawInputClass = classAtom
 
 	hwnd, err := createRawInputWindow()
 	if err != nil {
+		hostLog(0, "rawinput: createRawInputWindow failed: %v", err)
 		return 0, err
 	}
 	rawInputHWND = hwnd
