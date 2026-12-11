@@ -36,6 +36,7 @@ var (
 	devices    []deviceInfo
 	epollFd    int
 	hookDone   chan struct{}
+	hookStop   chan struct{}
 	keyHandler func(vkCode uint32, flags uint32, wParam uintptr)
 	hookMu     sync.Mutex
 )
@@ -50,12 +51,17 @@ func isGamepadFD(fd int) bool {
 }
 
 func startHook(handler func(vkCode uint32, flags uint32, wParam uintptr)) error {
+	// Stop any previous hook before taking hookMu: stopHook acquires the same
+	// lock, so calling it while holding it would deadlock.
 	hookMu.Lock()
-	defer hookMu.Unlock()
-
-	if epollFd > 0 {
+	running := epollFd > 0
+	hookMu.Unlock()
+	if running {
 		stopHook()
 	}
+
+	hookMu.Lock()
+	defer hookMu.Unlock()
 
 	matches, err := filepath.Glob("/dev/input/event*")
 	if err != nil || len(matches) == 0 {
@@ -97,15 +103,31 @@ func startHook(handler func(vkCode uint32, flags uint32, wParam uintptr)) error 
 	initGamepadStates()
 
 	done := make(chan struct{})
+	stop := make(chan struct{})
 	hookDone = done
-	go eventLoop(done)
+	hookStop = stop
+	go eventLoop(done, stop)
 	return nil
 }
 
 func stopHook() {
+	// Signal the loop and wait WITHOUT holding hookMu: eventLoop takes that
+	// same lock to read keyHandler, so holding it here would deadlock.
 	hookMu.Lock()
-	defer hookMu.Unlock()
+	stop := hookStop
+	done := hookDone
+	hookStop = nil
+	hookDone = nil
+	hookMu.Unlock()
 
+	if stop != nil {
+		close(stop)
+	}
+	if done != nil {
+		<-done
+	}
+
+	hookMu.Lock()
 	if epollFd > 0 {
 		unix.Close(epollFd)
 		epollFd = 0
@@ -114,13 +136,9 @@ func stopHook() {
 		unix.Close(d.fd)
 	}
 	devices = nil
-
-	if hookDone != nil {
-		<-hookDone
-		hookDone = nil
-	}
 	keyHandler = nil
 	clearGamepadStates()
+	hookMu.Unlock()
 }
 
 func isKeyboard(fd int) bool {
@@ -146,18 +164,29 @@ func isKeyboard(fd int) bool {
 	return keyBits[keyA/64]&(1<<(keyA%64)) != 0
 }
 
-func eventLoop(done chan struct{}) {
+func eventLoop(done chan struct{}, stop <-chan struct{}) {
 	defer close(done)
 
 	events := make([]unix.EpollEvent, 16)
 
 	for {
-		n, err := unix.EpollWait(epollFd, events, -1)
+		select {
+		case <-stop:
+			return
+		default:
+		}
+
+		// Closing an epoll fd does not wake up a blocked epoll_wait, so use a
+		// short timeout and check the stop channel between waits.
+		n, err := unix.EpollWait(epollFd, events, 250)
 		if err != nil {
 			if err == unix.EINTR {
 				continue
 			}
 			return
+		}
+		if n == 0 {
+			continue
 		}
 		for i := 0; i < n; i++ {
 			fd := int(events[i].Fd)
