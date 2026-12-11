@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"sync"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
@@ -30,6 +31,8 @@ type inputEvent struct {
 type deviceInfo struct {
 	fd        int
 	isGamepad bool
+	path      string
+	name      string
 }
 
 var (
@@ -73,25 +76,7 @@ func startHook(handler func(vkCode uint32, flags uint32, wParam uintptr)) error 
 		return fmt.Errorf("evdev: epoll_create1: %w", err)
 	}
 
-	var devs []deviceInfo
-	for _, dev := range matches {
-		fd, err := unix.Open(dev, unix.O_RDONLY|unix.O_NONBLOCK, 0)
-		if err != nil {
-			continue
-		}
-		isKB := isKeyboard(fd)
-		isGP := isGamepad(fd)
-		if !isKB && !isGP {
-			unix.Close(fd)
-			continue
-		}
-		ev := unix.EpollEvent{Events: unix.EPOLLIN, Fd: int32(fd)}
-		if err := unix.EpollCtl(epfd, unix.EPOLL_CTL_ADD, fd, &ev); err != nil {
-			unix.Close(fd)
-			continue
-		}
-		devs = append(devs, deviceInfo{fd, isGP})
-	}
+	devs := scanDevices(epfd, nil)
 	if len(devs) == 0 {
 		unix.Close(epfd)
 		return fmt.Errorf("evdev: no input devices found (user in 'input' group?)")
@@ -101,6 +86,14 @@ func startHook(handler func(vkCode uint32, flags uint32, wParam uintptr)) error 
 	devices = devs
 	keyHandler = handler
 	initGamepadStates()
+
+	gamepads := 0
+	for _, d := range devs {
+		if d.isGamepad {
+			gamepads++
+		}
+	}
+	hostLog(0, "keylistener: %d input device(s) opened, %d gamepad(s)", len(devs), gamepads)
 
 	done := make(chan struct{})
 	stop := make(chan struct{})
@@ -141,6 +134,102 @@ func stopHook() {
 	hookMu.Unlock()
 }
 
+// scanDevices opens any /dev/input/event* nodes that are not already in
+// existing and adds them to epollFd. It is called at startup and periodically
+// by eventLoop so controllers/keyboards connected after the plugin started are
+// picked up (Steam creates its virtual gamepad this way).
+func scanDevices(epollFd int, existing []deviceInfo) []deviceInfo {
+	matches, err := filepath.Glob("/dev/input/event*")
+	if err != nil {
+		return existing
+	}
+
+	known := make(map[string]struct{}, len(existing))
+	for _, d := range existing {
+		known[d.path] = struct{}{}
+	}
+
+	for _, path := range matches {
+		if _, ok := known[path]; ok {
+			continue
+		}
+
+		fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NONBLOCK, 0)
+		if err != nil {
+			continue
+		}
+		isKB := isKeyboard(fd)
+		isGP := isGamepad(fd)
+		if !isKB && !isGP {
+			unix.Close(fd)
+			continue
+		}
+		ev := unix.EpollEvent{Events: unix.EPOLLIN, Fd: int32(fd)}
+		if err := unix.EpollCtl(epollFd, unix.EPOLL_CTL_ADD, fd, &ev); err != nil {
+			unix.Close(fd)
+			continue
+		}
+
+		name := deviceName(fd)
+		kind := "keyboard"
+		switch {
+		case isKB && isGP:
+			kind = "keyboard+gamepad"
+		case isGP:
+			kind = "gamepad"
+		}
+		hostLog(0, "keylistener: opened %s (%s) as %s", path, name, kind)
+
+		existing = append(existing, deviceInfo{
+			fd:        fd,
+			isGamepad: isGP,
+			path:      path,
+			name:      name,
+		})
+	}
+
+	return existing
+}
+
+// deviceName returns the EVIOCGNAME string for an evdev fd.
+func deviceName(fd int) string {
+	var buf [256]byte
+	cmd := uintptr(2<<30) | uintptr('E'<<8) | uintptr(0x06) | uintptr(len(buf)<<16)
+	if _, _, err := unix.Syscall(unix.SYS_IOCTL, uintptr(fd), cmd, uintptr(unsafe.Pointer(&buf[0]))); err != 0 {
+		return "unknown"
+	}
+	end := 0
+	for end < len(buf) && buf[end] != 0 {
+		end++
+	}
+	return string(buf[:end])
+}
+
+func removeDevice(fd int) {
+	found := false
+	for i := range devices {
+		if devices[i].fd == fd {
+			devices = append(devices[:i], devices[i+1:]...)
+			found = true
+			break
+		}
+	}
+	if !found {
+		return
+	}
+
+	unix.EpollCtl(epollFd, unix.EPOLL_CTL_DEL, fd, nil)
+	unix.Close(fd)
+
+	gpStatesMu.Lock()
+	if gpStates != nil {
+		delete(gpStates, fd)
+	}
+	gpStatesMu.Unlock()
+
+	hostLog(0, "keylistener: device removed (fd %d)", fd)
+}
+
 func isKeyboard(fd int) bool {
 	var evBits [(unix.EV_CNT + 63) / 64]uint64
 	cmd := eviocgbit(0, len(evBits)*8)
@@ -168,12 +257,20 @@ func eventLoop(done chan struct{}, stop <-chan struct{}) {
 	defer close(done)
 
 	events := make([]unix.EpollEvent, 16)
+	lastScan := time.Now()
 
 	for {
 		select {
 		case <-stop:
 			return
 		default:
+		}
+
+		// Pick up devices that appeared after plugin_start (Steam's virtual
+		// gamepad, Bluetooth controllers, etc.).
+		if time.Since(lastScan) >= time.Second {
+			devices = scanDevices(epollFd, devices)
+			lastScan = time.Now()
 		}
 
 		// Closing an epoll fd does not wake up a blocked epoll_wait, so use a
@@ -190,11 +287,18 @@ func eventLoop(done chan struct{}, stop <-chan struct{}) {
 		}
 		for i := 0; i < n; i++ {
 			fd := int(events[i].Fd)
+			if events[i].Events&(unix.EPOLLHUP|unix.EPOLLERR) != 0 {
+				removeDevice(fd)
+				continue
+			}
 			var ev inputEvent
 			buf := (*(*[sizeofInputEvent]byte)(unsafe.Pointer(&ev)))[:]
 			for {
 				m, err := unix.Read(fd, buf)
 				if err != nil || m < sizeofInputEvent {
+					if err == unix.ENODEV {
+						removeDevice(fd)
+					}
 					break
 				}
 

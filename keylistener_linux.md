@@ -71,6 +71,30 @@ sudo udevadm control --reload-rules
 sudo udevadm trigger --subsystem-match=input
 ```
 
+### Steam / Steam Input
+
+The plugin opens devices read-only and never calls `EVIOCGRAB`, so it does not
+interfere with Steam or with games. On Linux, Steam Input normally grabs the
+physical controller and exposes a virtual one (usually
+`Microsoft X-Box 360 pad` or `Steam Virtual Gamepad`).
+
+The plugin rescans `/dev/input/event*` about once per second, so:
+
+- Steam's virtual controller is picked up even if Steam starts **after** the bot;
+- Bluetooth/USB controllers connected later are also detected;
+- unplugged devices are removed automatically.
+
+Look for these lines in the bot log:
+
+```
+[PLUGIN] keylistener: opened /dev/input/eventNN (Microsoft X-Box 360 pad) as gamepad
+```
+
+If a running game grabs the virtual controller exclusively, no other process
+can read it. In that case, map the controller to keyboard keys in Steam Input
+(Desktop Layout) — the keyboard path keeps working — or run the bot on another
+machine.
+
 ### SELinux
 
 If devices open but no events arrive, check for SELinux denials:

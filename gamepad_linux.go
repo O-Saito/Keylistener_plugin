@@ -11,56 +11,60 @@ import (
 )
 
 const (
-	BTN_SOUTH  = 0x130
-	BTN_EAST   = 0x131
-	BTN_C      = 0x132
-	BTN_NORTH  = 0x133
-	BTN_WEST   = 0x134
-	BTN_TL     = 0x136
-	BTN_TR     = 0x137
-	BTN_TL2    = 0x138
-	BTN_TR2    = 0x139
-	BTN_SELECT = 0x13a
-	BTN_START  = 0x13b
-	BTN_MODE   = 0x13c
-	BTN_THUMBL = 0x13d
-	BTN_THUMBR = 0x13e
+	BTN_SOUTH      = 0x130
+	BTN_EAST       = 0x131
+	BTN_C          = 0x132
+	BTN_NORTH      = 0x133
+	BTN_WEST       = 0x134
+	BTN_TL         = 0x136
+	BTN_TR         = 0x137
+	BTN_TL2        = 0x138
+	BTN_TR2        = 0x139
+	BTN_SELECT     = 0x13a
+	BTN_START      = 0x13b
+	BTN_MODE       = 0x13c
+	BTN_THUMBL     = 0x13d
+	BTN_THUMBR     = 0x13e
 	BTN_DPAD_UP    = 0x220
 	BTN_DPAD_DOWN  = 0x222
 	BTN_DPAD_LEFT  = 0x221
 	BTN_DPAD_RIGHT = 0x223
 
-	ABS_X    = 0x00
-	ABS_Y    = 0x01
-	ABS_Z    = 0x02
-	ABS_RX   = 0x03
-	ABS_RY   = 0x04
-	ABS_RZ   = 0x05
+	ABS_X     = 0x00
+	ABS_Y     = 0x01
+	ABS_Z     = 0x02
+	ABS_RX    = 0x03
+	ABS_RY    = 0x04
+	ABS_RZ    = 0x05
 	ABS_HAT0X = 0x10
 	ABS_HAT0Y = 0x11
 )
 
-const btnMax = 0x13f
+const btnMax = 0x223
 
 const (
-	deadzone      = 0.05
-	emitThrottle  = 33 * time.Millisecond
+	deadzone     = 0.05
+	emitThrottle = 33 * time.Millisecond
 )
 
 var btnNames = map[uint16]string{
-	BTN_SOUTH:  "south",
-	BTN_EAST:   "east",
-	BTN_NORTH:  "north",
-	BTN_WEST:   "west",
-	BTN_TL:     "l1",
-	BTN_TR:     "r1",
-	BTN_TL2:    "l2",
-	BTN_TR2:    "r2",
-	BTN_SELECT: "select",
-	BTN_START:  "start",
-	BTN_MODE:   "guide",
-	BTN_THUMBL: "l3",
-	BTN_THUMBR: "r3",
+	BTN_SOUTH:      "south",
+	BTN_EAST:       "east",
+	BTN_NORTH:      "north",
+	BTN_WEST:       "west",
+	BTN_TL:         "l1",
+	BTN_TR:         "r1",
+	BTN_TL2:        "l2",
+	BTN_TR2:        "r2",
+	BTN_SELECT:     "select",
+	BTN_START:      "start",
+	BTN_MODE:       "guide",
+	BTN_THUMBL:     "l3",
+	BTN_THUMBR:     "r3",
+	BTN_DPAD_UP:    "dpad_up",
+	BTN_DPAD_DOWN:  "dpad_down",
+	BTN_DPAD_LEFT:  "dpad_left",
+	BTN_DPAD_RIGHT: "dpad_right",
 }
 
 type axisInfo struct {
@@ -141,16 +145,21 @@ func isGamepad(fd int) bool {
 	if evBits[unix.EV_KEY/64]&(1<<(unix.EV_KEY%64)) == 0 {
 		return false
 	}
-	if evBits[unix.EV_ABS/64]&(1<<(unix.EV_ABS%64)) == 0 {
-		return false
-	}
 
 	var keyBits [(btnMax + 63) / 64]uint64
 	cmd = eviocgbit(unix.EV_KEY, len(keyBits)*8)
 	if _, _, err := unix.Syscall(unix.SYS_IOCTL, uintptr(fd), cmd, uintptr(unsafe.Pointer(&keyBits))); err != 0 {
 		return false
 	}
+	// Any standard gamepad button is enough to classify the device, even if it
+	// has no ABS axes (e.g. arcade sticks). This also covers Steam's virtual
+	// controllers, which expose the same BTN_* codes.
 	for code := BTN_SOUTH; code <= BTN_THUMBR; code++ {
+		if keyBits[code/64]&(1<<(code%64)) != 0 {
+			return true
+		}
+	}
+	for code := BTN_DPAD_UP; code <= BTN_DPAD_RIGHT; code++ {
 		if keyBits[code/64]&(1<<(code%64)) != 0 {
 			return true
 		}
@@ -159,7 +168,8 @@ func isGamepad(fd int) bool {
 }
 
 func isGamepadCode(code uint16) bool {
-	return code >= BTN_SOUTH && code <= BTN_THUMBR
+	return (code >= BTN_SOUTH && code <= BTN_THUMBR) ||
+		(code >= BTN_DPAD_UP && code <= BTN_DPAD_RIGHT)
 }
 
 func updateGamepadButton(fd int, code uint16, value int32) {
@@ -218,16 +228,24 @@ func buildGamepadEvent(st *gamepadState) map[string]any {
 		buttons[name] = st.buttons[code]
 	}
 
-	// D-pad from hat
+	// D-pad from hat (keep any BTN_DPAD_* values already set above)
 	if r, ok := st.axisRanges[ABS_HAT0X]; ok {
 		v := normalizeAxis(ABS_HAT0X, st.rawAxes[ABS_HAT0X], r)
-		buttons["dpad_left"] = v < -0.5
-		buttons["dpad_right"] = v > 0.5
+		if v < -0.5 {
+			buttons["dpad_left"] = true
+		}
+		if v > 0.5 {
+			buttons["dpad_right"] = true
+		}
 	}
 	if r, ok := st.axisRanges[ABS_HAT0Y]; ok {
 		v := normalizeAxis(ABS_HAT0Y, st.rawAxes[ABS_HAT0Y], r)
-		buttons["dpad_up"] = v < -0.5
-		buttons["dpad_down"] = v > 0.5
+		if v < -0.5 {
+			buttons["dpad_up"] = true
+		}
+		if v > 0.5 {
+			buttons["dpad_down"] = true
+		}
 	}
 
 	axes := make(map[string]float64)
